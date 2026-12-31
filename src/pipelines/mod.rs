@@ -1,3 +1,4 @@
+pub(crate) mod download;
 pub(crate) mod download_split;
 pub(crate) mod download_zip;
 pub(crate) mod hdfs_upload;

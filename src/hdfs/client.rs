@@ -1,10 +1,9 @@
-use crate::core::auth::get_spnego_header;
-use reqwest::{header::AUTHORIZATION, redirect::Policy, Client};
+use crate::core::{auth::get_spnego_header, http::build_client};
+use reqwest::{header::AUTHORIZATION, Client, Url};
 use serde::Deserialize;
-use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
-struct FileStatsuWrapper {
+struct FileStatusWrapper {
     #[serde(rename = "FileStatus")]
     file_status: FileStatus,
 }
@@ -35,58 +34,56 @@ struct HdfsEntryStatus {
     length: u64,
 }
 
-pub(crate) fn build_hdfs_client(timeout_secs: u64) -> Result<Client, String> {
-    Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| e.to_string())
+#[derive(Clone)]
+pub(crate) struct HdfsEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub use_https: bool,
+}
+
+impl HdfsEndpoint {
+    /// Encode path components separately from query parameters.
+    pub fn url(&self, path: &str, op: &str) -> Result<Url, String> {
+        let scheme = if self.use_https { "https" } else { "http" };
+        let mut url = Url::parse(&format!(
+            "{}://{}:{}/webhdfs/v1",
+            scheme, self.host, self.port
+        ))
+        .map_err(|e| e.to_string())?;
+        url.path_segments_mut()
+            .map_err(|_| "Invalid WebHDFS base URL")?
+            .extend(path.trim_matches('/').split('/'));
+        url.query_pairs_mut().append_pair("op", op);
+        Ok(url)
+    }
 }
 
 pub(crate) async fn fetch_hdfs_file_details(
-    host: String,
-    port: u16,
+    endpoint: HdfsEndpoint,
     hdfs_dir: String,
     suffix_filter: Option<Vec<String>>,
     recursive: bool,
-    use_https: bool,
 ) -> Result<Vec<(String, String, u64)>, String> {
-    let client = build_hdfs_client(60)?;
-    let scheme = if use_https { "https" } else { "http" };
-    let trimmed = hdfs_dir.trim().trim_end_matches('/');
-    let clean_root = if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{}", trimmed)
-    };
+    let client = build_client(60)?;
+    let clean_root = format!("/{}", hdfs_dir.trim_matches('/'));
     let mut dirs_to_scan = vec![clean_root];
     let mut results: Vec<(String, String, u64)> = Vec::new();
 
     while let Some(current_dir) = dirs_to_scan.pop() {
-        let api_dir = if current_dir.is_empty() {
-            "/"
-        } else {
-            &current_dir
-        };
-        let url = format!(
-            "{}://{}:{}/webhdfs/v1{}?op=LISTSTATUS",
-            scheme, host, port, api_dir
-        );
-        let auth = get_spnego_header(&host)?;
+        let url = endpoint.url(&current_dir, "LISTSTATUS")?;
+        let auth = get_spnego_header(&endpoint.host)?;
         let res = client
-            .get(&url)
+            .get(url)
             .header(AUTHORIZATION, auth)
             .send()
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| format!("Gagal LISTSTATUS pada '{}': {}", api_dir, e))?;
+            .map_err(|e| format!("Gagal LISTSTATUS pada '{}': {}", current_dir, e))?;
 
         let wrapper: ListStatusWrapper = res.json().await.map_err(|e| e.to_string())?;
         for item in wrapper.file_statuses.file_status {
-            let full_path = format!("{}/{}", current_dir, item.path_suffix);
+            let full_path = format!("{}/{}", current_dir.trim_end_matches('/'), item.path_suffix);
 
             if item.entry_type == "DIRECTORY" {
                 if recursive {
@@ -111,26 +108,40 @@ pub(crate) async fn fetch_hdfs_file_details(
 
 pub(crate) async fn get_file_size(
     client: &Client,
-    host: &str,
-    port: u16,
+    endpoint: &HdfsEndpoint,
     hdfs_path: &str,
-    use_https: bool,
 ) -> Result<u64, String> {
-    let scheme = if use_https { "https" } else { "http" };
-    let url = format!(
-        "{}://{}:{}/webhdfs/v1{}?op=GETFILESTATUS",
-        scheme, host, port, hdfs_path
-    );
-    let auth = get_spnego_header(host)?;
+    let url = endpoint.url(hdfs_path, "GETFILESTATUS")?;
+    let auth = get_spnego_header(&endpoint.host)?;
 
     let res = client
-        .get(&url)
+        .get(url)
         .header(AUTHORIZATION, auth)
         .send()
         .await
         .map_err(|e| e.to_string())?
         .error_for_status()
         .map_err(|e| e.to_string())?;
-    let meta: FileStatsuWrapper = res.json().await.map_err(|e| e.to_string())?;
+    let meta: FileStatusWrapper = res.json().await.map_err(|e| e.to_string())?;
     Ok(meta.file_status.length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_literal_path_characters() {
+        let endpoint = HdfsEndpoint {
+            host: "example.org".into(),
+            port: 9871,
+            use_https: true,
+        };
+        let root = endpoint.url("/", "LISTSTATUS").unwrap();
+        assert_eq!(root.path(), "/webhdfs/v1/");
+        let url = endpoint.url("/sales/Q4 #1?%.csv", "OPEN").unwrap();
+        assert_eq!(url.path(), "/webhdfs/v1/sales/Q4%20%231%3F%25.csv");
+        assert_eq!(url.query(), Some("op=OPEN"));
+        assert_eq!(url.fragment(), None);
+    }
 }

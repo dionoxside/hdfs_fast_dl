@@ -1,4 +1,3 @@
-markdown
 # System Architecture & Technical Design (`hdfs_fast_dl`)
 
 ## 1. Overview & Design Goals
@@ -10,7 +9,7 @@ markdown
    - **Kerberos (GSS-API):** Avoids linking against `libkrb5-dev` C headers at compile time. Instead, uses `libloading` to dynamically open `libgssapi_krb5.so.2` (or `.so`) on the target Linux host and invokes `gss_import_name` + `gss_init_sec_context` using the standard RFC 2744 `GSS_C_NT_HOSTBASED_SERVICE` OID (`1.2.840.113554.1.2.1.4` -> `[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x01, 0x04]`).
 2. **Corporate Network Resilience:**
    - Explicitly configures `reqwest::Client` with `.no_proxy()` to bypass system HTTP proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`) when reaching internal DataNode hostnames.
-   - Configures `.danger_accept_invalid_certs(true)` to support internal enterprise CAs / self-signed NameNode & DataNode TLS certificates.
+   - Uses `HDFS_FAST_DL_CA_BUNDLE` to trust enterprise certificates. The legacy setting accepts invalid certificates if this variable is unset.
    - Disables automatic HTTP redirects (`Policy::none()`) because WebHDFS returns a `307 Temporary Redirect` from NameNode to DataNode, requiring custom header handling between hops.
 3. **Concurrency Model & GIL Management:**
    - All Python entrypoints release the Python GIL via `py.allow_threads(|| ...)` and spin up a multi-threaded `tokio::runtime::Builder::new_multi_thread()`.
@@ -29,24 +28,24 @@ markdown
 
 ### B. Parallel Chunked Download (`download_single_file_to_temp`)
 1. Queries `?op=GETFILESTATUS` to retrieve exact `FileStatus.length`.
-2. Pre-allocates a local `.tmp` file (`file.set_len(total_size)`).
+2. Pre-allocates a raw file in a unique directory beside the output (`file.set_len(total_size)`).
 3. Divides `[0, total_size)` into chunks of `chunk_size_mb * 1024 * 1024` bytes.
 4. Spawns async tasks in a `JoinSet`, each acquiring a permit from the shared `Semaphore`.
-5. Each task fetches `?op=OPEN&offset=<offset>&length=<len>`, follows the `307` redirect to the DataNode, and writes bytes at `SeekFrom::Start(offset)` behind a `tokio::sync::Mutex<File>`.
+5. Each task fetches `?op=OPEN&offset=<offset>&length=<len>`, follows the `307` redirect to the DataNode, and verifies HTTP 200 and the exact byte count before writing at `SeekFrom::Start(offset)` behind a `tokio::sync::Mutex<File>`.
 
 ### C. Archiving & Row-Splitting Pipelines
 - **Standard Zip (`run_standard_pipeline`):**
-  - After all `.tmp` files complete, `spawn_blocking` streams each `.tmp` file via a 1 MB `BufReader` into a `ZipWriter` (`SimpleFileOptions` with `Deflated` or `Stored` + optional `AesMode::Aes256`).
-  - Temporary `.tmp` files are deleted immediately after archive finalization.
+  - After all downloads complete, `spawn_blocking` streams each staged file via a 1 MiB `BufReader` into a `ZipWriter` (`SimpleFileOptions` with `Deflated` or `Stored` + optional `AesMode::Aes256`).
+  - Both pipelines flush the staged ZIP and rename it into place. A temporary directory guard removes staging files on return or error.
 - **Row-Split Zip (`run_row_split_pipeline`):**
-  - Wraps the `.tmp` file reader in `flate2::read::MultiGzDecoder` if the source filename ends with `.gz`/`.gzip` (supports multi-member Gzip streams produced by Spark/Hadoop), otherwise reads raw bytes.
-  - Uses `BufRead::read_until(b'\n', &mut line_buf)` to stream line-by-line with O(1) memory footprint regardless of uncompressed file size.
+  - Wraps the staged file reader in `flate2::read::MultiGzDecoder` if the source filename ends with `.gz`/`.gzip` (supports multi-member Gzip streams produced by Spark/Hadoop), otherwise reads raw bytes.
+  - Uses `BufRead::read_until(b'\n', &mut line_buf)` to stream line-by-line with memory proportional to the longest physical line plus the header.
   - Captures the first line as `header_bytes` when `has_header=true` and writes it at the start of every new `<stem>_partNNN.<ext>` entry inside the shared `ZipWriter`.
 
 ### D. Streaming Upload (`run_upload_pipeline`)
 1. Iterates over `(local_path, hdfs_dest_path)` pairs bounded by `Semaphore(concurrency)`.
 2. Sends `PUT /webhdfs/v1/<hdfs_dest_path>?op=CREATE&overwrite=<bool>` with SPNEGO header to obtain the `307` DataNode `Location`.
-3. Wraps `tokio::fs::File` in a 1 MB chunked async stream (`futures_util::stream::unfold` -> `reqwest::Body::wrap_stream`) and `PUT`s directly to the DataNode (`201 Created`).
+3. Wraps `tokio::fs::File` in a 1 MiB chunked async stream (`futures_util::stream::unfold` -> `reqwest::Body::wrap_stream`) and `PUT`s directly to the DataNode (`201 Created`).
 
 ### E. Jupyter Notebook Progress Reporting
 - Standard terminal progress crates (`indicatif`) suppress output or spam newlines in Jupyter `ipykernel` non-TTY environments.
@@ -54,19 +53,16 @@ markdown
 
 ---
 
-## 3. Codebase Structure & Extension Guidelines
+### F. Multipart API uploads
 
-```text
-hdfs_fast_dl/
-├── Cargo.toml       # Dependencies: pyo3 0.20, tokio 1, reqwest 0.12 (rustls), zip 2.2, flate2 1.0, libloading 0.8
-├── pyproject.toml   # Maturin build backend config (requires-python >= 3.7)
-├── README.md        # Build instructions & Python API usage
-├── DESIGN.md        # Architecture & implementation reference
-└── src/
-    └── lib.rs       # Complete Rust implementation (GSS-API FFI, WebHDFS async clients, ZIP/Gzip pipelines, PyO3 bindings)
-```
+`src/api/uploader.rs` uses the local file length and `read_exact` for each sequential POST. Empty files return their destination without any POST. A bounded stream schedules different files concurrently. The receiver must support the append semantics described in [the README](readme.md).
 
-### Rules for Future Modifications
-1. **Keep Cross-Compile Pure Rust / Dynamic FFI:** Do not add crates that require native C libraries (`openssl-sys`, `gssapi-sys`, `libz-ng-sys` with native C build) unless verified with `cargo zigbuild`.
-2. **Preserve `py.allow_threads`:** Any new blocking or async Python-exposed function must release the GIL before blocking on Tokio.
-3. **Preserve `no_proxy()` & `danger_accept_invalid_certs(true)`:** Required for internal Hadoop cluster routing and TLS setup.
+## 3. Code layout
+
+- `src/lib.rs` registers the Python module. `src/bindings/` validates Python arguments and releases the GIL.
+- `src/core/` contains GSS-API, HTTP client setup and progress output.
+- `src/hdfs/` handles WebHDFS, while `src/api/` handles bearer-authenticated multipart uploads.
+- `src/pipelines/download.rs` shares metadata lookup, scheduling and temporary storage between the two ZIP paths.
+- `src/archive/` contains ZIP options, archive finalization and physical-line splitting.
+
+Keep the runtime loading of GSS-API and the proxy policy for the internal cluster. Test native dependencies with the Linux Zig build before introducing them.

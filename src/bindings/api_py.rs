@@ -1,4 +1,4 @@
-use super::build_runtime;
+use super::{build_runtime, validate_concurrency};
 use crate::api::uploader::run_api_upload_pipeline;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -21,8 +21,10 @@ pub(crate) fn upload_files_api(
     chunk_size_mb: usize,
     max_concurrency: usize,
 ) -> PyResult<Vec<String>> {
+    validate_concurrency("max_concurrency", max_concurrency)?;
     let chunk_size_bytes: usize = chunk_size_mb
         .checked_mul(1024 * 1024)
+        .filter(|&size| size <= isize::MAX as usize)
         .ok_or_else(|| PyValueError::new_err("chunk_size terlalu besar"))?;
 
     if chunk_size_bytes == 0 {

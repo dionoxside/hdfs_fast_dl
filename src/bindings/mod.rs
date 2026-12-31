@@ -12,3 +12,14 @@ pub(crate) fn build_runtime() -> PyResult<Runtime> {
         .build()
         .map_err(|e| PyRuntimeError::new_err(format!("Gagal membuat runtime tokio: {}", e)))
 }
+
+fn validate_concurrency(name: &str, value: usize) -> PyResult<()> {
+    if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&value) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{} must be between 1 and {}",
+            name,
+            tokio::sync::Semaphore::MAX_PERMITS
+        )));
+    }
+    Ok(())
+}

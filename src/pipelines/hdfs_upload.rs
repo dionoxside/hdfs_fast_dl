@@ -1,7 +1,8 @@
 use super::spawn_byte_progress_monitor;
 use crate::{
+    core::http::build_client,
     core::progress::{py_print_progress, render_bar},
-    hdfs::{client::build_hdfs_client, uploader::upload_single_file_hdfs},
+    hdfs::{client::HdfsEndpoint, uploader::upload_single_file_hdfs},
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,12 +11,10 @@ use std::sync::{
 use tokio::{sync::Semaphore, task::JoinSet};
 
 pub(crate) async fn run_upload_pipeline(
-    host: String,
-    port: u16,
+    endpoint: HdfsEndpoint,
     file_pairs: Vec<(String, String)>,
     overwrite: bool,
     concurrency: usize,
-    use_https: bool,
     show_progress: bool,
 ) -> Result<u64, String> {
     if file_pairs.is_empty() {
@@ -26,10 +25,15 @@ pub(crate) async fn run_upload_pipeline(
     for (local_path, _) in &file_pairs {
         let meta = std::fs::metadata(local_path)
             .map_err(|e| format!("File tidak ditemukan '{}': {}", local_path, e))?;
-        total_bytes += meta.len();
+        if !meta.is_file() {
+            return Err(format!("Not a regular file: {}", local_path));
+        }
+        total_bytes = total_bytes
+            .checked_add(meta.len())
+            .ok_or("Total file size overflow")?;
     }
 
-    let client = build_hdfs_client(300)?;
+    let client = build_client(300)?;
     let uploaded_counter = Arc::new(AtomicU64::new(0));
     let all_done = Arc::new(AtomicBool::new(false));
 
@@ -54,19 +58,20 @@ pub(crate) async fn run_upload_pipeline(
             .acquire_owned()
             .await
             .map_err(|e| e.to_string())?;
+        while let Some(result) = join_set.try_join_next() {
+            result.map_err(|e| e.to_string())??;
+        }
         let c_client = client.clone();
-        let c_host = host.clone();
+        let endpoint = endpoint.clone();
         let c_counter = uploaded_counter.clone();
 
         join_set.spawn(async move {
             let res = upload_single_file_hdfs(
                 c_client,
-                c_host,
-                port,
+                endpoint,
                 local_path,
                 hdfs_dest_path,
                 overwrite,
-                use_https,
                 c_counter,
             )
             .await;

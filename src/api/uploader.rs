@@ -1,21 +1,18 @@
+use crate::core::http::build_client;
+use futures_util::{stream, StreamExt, TryFutureExt, TryStreamExt};
 use reqwest::{
     multipart::{Form, Part},
     Client,
 };
-use std::{path::Path, sync::Arc, time::Duration};
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, BufReader as tBufReader},
-    sync::Semaphore,
-    task::JoinSet,
-};
+use std::path::Path;
+use tokio::{fs::File, io::AsyncReadExt};
 
 async fn upload_single_file_api(
-    client: Client,
+    client: &Client,
     file_path: String,
-    url_upload: String,
-    token: String,
-    site_url: String,
+    url_upload: &str,
+    token: &str,
+    site_url: &str,
     file_dst: String,
     chunk_size_bytes: usize,
 ) -> Result<String, String> {
@@ -23,56 +20,55 @@ async fn upload_single_file_api(
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
+        .ok_or_else(|| format!("invalid file name: {}", file_path))?;
+    let content_type = mime_guess::from_path(path).first_or_octet_stream();
 
-    let content_type = mime_guess::from_path(path)
-        .first_or_octet_stream()
-        .to_string();
-
-    let file = File::open(path)
+    let mut file = File::open(path)
         .await
         .map_err(|e| format!("Gagal membuka {}: {}", file_path, e))?;
-    let mut reader = tBufReader::with_capacity(chunk_size_bytes, file);
-    let mut buf = vec![0u8; chunk_size_bytes];
 
-    loop {
-        let n = reader
-            .read(&mut buf)
+    let meta = file.metadata().await.map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular file: {}", file_path));
+    }
+
+    let mut remaining = meta.len();
+    while remaining > 0 {
+        let len = remaining.min(chunk_size_bytes as u64) as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|e| e.to_string())?;
+        buf.resize(len, 0);
+        file.read_exact(&mut buf)
             .await
             .map_err(|e| format!("Gagal membaca chunk {}: {}", file_path, e))?;
-        if n == 0 {
-            break;
-        }
 
-        let part = Part::bytes(buf[..n].to_vec())
-            .file_name(file_name.clone())
-            .mime_str(&content_type)
+        let part = Part::bytes(buf)
+            .file_name(file_name.to_owned())
+            .mime_str(content_type.as_ref())
             .map_err(|e| e.to_string())?;
-
         let form = Form::new()
-            .text("site_url", site_url.clone())
+            .text("site_url", site_url.to_owned())
             .text("file_path", file_dst.clone())
             .part("file", part);
 
         let res = client
-            .post(&url_upload)
-            .bearer_auth(&token)
+            .post(url_upload)
+            .bearer_auth(token)
             .multipart(form)
             .send()
             .await
-            .map_err(|e| format!("Request error pada {}: {:?}", file_path, e))?;
+            .map_err(|e| format!("Request error pada {}: {}", file_path, e.without_url()))?;
 
         if !res.status().is_success() {
-            let status = res.status();
-            let err_body = res.text().await.unwrap_or_default();
             return Err(format!(
-                "HTTP {} saat upload {}: {}",
-                status, file_path, err_body
+                "HTTP {} saat upload {} pada offset {}",
+                res.status(),
+                file_path,
+                meta.len() - remaining
             ));
         }
+        remaining -= len as u64;
     }
-
     Ok(file_dst)
 }
 
@@ -84,49 +80,23 @@ pub(crate) async fn run_api_upload_pipeline(
     chunk_size_bytes: usize,
     max_concurrency: usize,
 ) -> Result<Vec<String>, String> {
-    let client = Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true) // <-- izinkan sertifikat SSL internal/self-signed
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
-    let mut join_set = JoinSet::new();
-
-    for (file_path, file_dst) in files {
-        let permit = semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let c_client = client.clone();
-        let c_url = url_upload.clone();
-        let c_token = token.clone();
-        let c_site = site_url.clone();
-
-        join_set.spawn(async move {
-            let res = upload_single_file_api(
-                c_client,
-                file_path,
-                c_url,
-                c_token,
-                c_site,
-                file_dst,
+    let client = build_client(300)?;
+    let mut completed: Vec<_> = stream::iter(files.into_iter().enumerate())
+        .map(|(index, (path, dst))| {
+            upload_single_file_api(
+                &client,
+                path,
+                &url_upload,
+                &token,
+                &site_url,
+                dst,
                 chunk_size_bytes,
             )
-            .await;
-            drop(permit);
-            res
-        });
-    }
-
-    let mut completed = Vec::with_capacity(join_set.len());
-    while let Some(task_res) = join_set.join_next().await {
-        let dst = task_res.map_err(|e| e.to_string())??;
-        completed.push(dst);
-    }
-
-    Ok(completed)
+            .map_ok(move |dst| (index, dst))
+        })
+        .buffer_unordered(max_concurrency)
+        .try_collect()
+        .await?;
+    completed.sort_unstable_by_key(|(index, _)| *index);
+    Ok(completed.into_iter().map(|(_, dst)| dst).collect())
 }

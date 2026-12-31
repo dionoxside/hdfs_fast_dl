@@ -1,4 +1,4 @@
-use super::zip_builder::build_zip_options;
+use super::zip_builder::ArchiveOptions;
 use flate2::read::MultiGzDecoder;
 use std::{
     fs::File as StdFile,
@@ -11,33 +11,31 @@ use std::{
 };
 use zip::ZipWriter;
 
+pub(crate) struct RowSplit {
+    pub rows_per_file: usize,
+    pub has_header: bool,
+}
+
 pub(crate) fn write_split_rows_to_zip<W: Write + Seek>(
     zip: &mut ZipWriter<W>,
-    raw_path: &str,
+    raw_path: &Path,
     source_filename: &str,
-    custom_inner_names: Option<&str>,
-    rows_per_file: usize,
-    has_header: bool,
-    compression_level: i64,
-    password: Option<&str>,
-    encryption: Option<String>,
+    custom_name: Option<&str>,
+    split: &RowSplit,
+    archive: &ArchiveOptions,
     rows_counter: &Arc<AtomicU64>,
 ) -> Result<usize, String> {
-    let is_gz = source_filename.to_lowercase().ends_with(".gz")
-        || source_filename.to_lowercase().ends_with(".gzip");
-
-    let clean_name = if is_gz {
-        source_filename
-            .strip_suffix(".gz")
-            .or_else(|| source_filename.strip_suffix(".GZ"))
-            .or_else(|| source_filename.strip_suffix(".gzip"))
-            .or_else(|| source_filename.strip_suffix(".GZIP"))
-            .unwrap_or(source_filename)
+    let source = Path::new(source_filename);
+    let is_gz = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("gzip"));
+    let clean_path = if is_gz {
+        Path::new(source.file_stem().unwrap_or_default())
     } else {
-        source_filename
+        source
     };
 
-    let clean_path = Path::new(clean_name);
     let default_stem = clean_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -47,10 +45,7 @@ pub(crate) fn write_split_rows_to_zip<W: Write + Seek>(
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    let (base_stem, inner_ext) = match custom_inner_names
-        .map(|n| n.trim())
-        .filter(|n| !n.is_empty())
-    {
+    let (base_stem, inner_ext) = match custom_name.map(|n| n.trim()).filter(|n| !n.is_empty()) {
         Some(custom) => {
             let cp = Path::new(custom);
             let stem = cp.file_stem().and_then(|s| s.to_str()).unwrap_or(custom);
@@ -63,7 +58,7 @@ pub(crate) fn write_split_rows_to_zip<W: Write + Seek>(
         None => (default_stem, default_ext),
     };
 
-    let options = build_zip_options(compression_level, password, encryption.as_deref());
+    let options = archive.file_options();
 
     let input_file = StdFile::open(raw_path).map_err(|e| e.to_string())?;
     let raw_reader = BufReader::with_capacity(1024 * 1024, input_file);
@@ -77,15 +72,14 @@ pub(crate) fn write_split_rows_to_zip<W: Write + Seek>(
     let mut header_bytes: Option<Vec<u8>> = None;
     let mut line_buf = Vec::with_capacity(8192);
 
-    if has_header {
+    if split.has_header {
         let n = line_reader
             .read_until(b'\n', &mut line_buf)
             .map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(0);
         }
-        header_bytes = Some(line_buf.clone());
-        line_buf.clear();
+        header_bytes = Some(std::mem::take(&mut line_buf));
     }
 
     let mut part_num: usize = 0;
@@ -100,7 +94,7 @@ pub(crate) fn write_split_rows_to_zip<W: Write + Seek>(
             break;
         }
 
-        if part_num == 0 || rows_in_current_part >= rows_per_file {
+        if part_num == 0 || rows_in_current_part >= split.rows_per_file {
             part_num += 1;
             let inner_filename = if inner_ext.is_empty() {
                 format!("{}_part{:03}", base_stem, part_num)

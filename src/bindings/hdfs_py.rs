@@ -1,13 +1,32 @@
-use super::build_runtime;
+use super::{build_runtime, validate_concurrency};
 use crate::{
-    hdfs::client::fetch_hdfs_file_details,
+    archive::{row_splitter::RowSplit, zip_builder::ArchiveOptions},
+    hdfs::client::{fetch_hdfs_file_details, HdfsEndpoint},
     pipelines::{
-        download_split::run_row_split_pipeline, download_zip::run_standard_pipeline,
-        hdfs_upload::run_upload_pipeline,
+        download::DownloadRequest, download_split::run_row_split_pipeline,
+        download_zip::run_standard_pipeline, hdfs_upload::run_upload_pipeline,
     },
 };
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+
+fn download_chunk_bytes(chunk_size_mb: u64, concurrency: usize) -> PyResult<u64> {
+    validate_concurrency("concurrency", concurrency)?;
+    chunk_size_mb
+        .checked_mul(1024 * 1024)
+        .filter(|&size| size != 0)
+        .ok_or_else(|| PyValueError::new_err("chunk_size_mb must be positive and fit in u64 bytes"))
+}
+
+fn resolve_alias<T>(old: Option<T>, new: Option<T>, names: &str) -> PyResult<Option<T>> {
+    match (old, new) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(format!(
+            "Specify only one of {}",
+            names
+        ))),
+        (old, new) => Ok(old.or(new)),
+    }
+}
 
 #[pyfunction]
 #[pyo3(signature = (
@@ -15,7 +34,7 @@ use pyo3::prelude::*;
     port,
     hdfs_paths,
     output_zip_path,
-    inner_names,
+    inner_names=None,
     chunk_size_mb=16,
     concurrency=8,
     compression_level=6,
@@ -39,23 +58,25 @@ pub(crate) fn download_and_zip(
     use_https: bool,
     show_progress: bool,
 ) -> PyResult<u64> {
-    py.allow_threads(|| {
-        let rt = build_runtime()?;
-        rt.block_on(run_standard_pipeline(
+    let request = DownloadRequest {
+        endpoint: HdfsEndpoint {
             host,
             port,
-            hdfs_paths,
-            output_zip_path,
-            inner_names,
-            chunk_size_mb,
-            concurrency,
-            compression_level,
-            password,
-            encryption,
             use_https,
-            show_progress,
-        ))
-        .map_err(PyRuntimeError::new_err)
+        },
+        paths: hdfs_paths,
+        output_zip_path,
+        inner_names,
+        chunk_size: download_chunk_bytes(chunk_size_mb, concurrency)?,
+        concurrency,
+        archive: ArchiveOptions::new(compression_level, password, encryption)
+            .map_err(PyValueError::new_err)?,
+        show_progress,
+    };
+    py.allow_threads(|| {
+        let rt = build_runtime()?;
+        rt.block_on(run_standard_pipeline(request))
+            .map_err(PyRuntimeError::new_err)
     })
 }
 
@@ -74,7 +95,9 @@ pub(crate) fn download_and_zip(
     password=None,
     encryption=None,
     use_https=true,
-    show_progress=true
+    show_progress=true,
+    *,
+    inner_names=None
 ))]
 pub(crate) fn download_and_split_rows(
     py: Python<'_>,
@@ -92,24 +115,32 @@ pub(crate) fn download_and_split_rows(
     encryption: Option<String>,
     use_https: bool,
     show_progress: bool,
+    inner_names: Option<Vec<String>>,
 ) -> PyResult<usize> {
+    let inner_names = resolve_alias(inner_name, inner_names, "inner_name, inner_names")?;
+    let request = DownloadRequest {
+        endpoint: HdfsEndpoint {
+            host,
+            port,
+            use_https,
+        },
+        paths: hdfs_paths,
+        output_zip_path,
+        inner_names,
+        chunk_size: download_chunk_bytes(chunk_size_mb, concurrency)?,
+        concurrency,
+        archive: ArchiveOptions::new(compression_level, password, encryption)
+            .map_err(PyValueError::new_err)?,
+        show_progress,
+    };
     py.allow_threads(|| {
         let rt = build_runtime()?;
         rt.block_on(run_row_split_pipeline(
-            host,
-            port,
-            hdfs_paths,
-            output_zip_path,
-            inner_name,
-            rows_per_file,
-            has_header,
-            chunk_size_mb,
-            concurrency,
-            compression_level,
-            password,
-            encryption,
-            use_https,
-            show_progress,
+            request,
+            RowSplit {
+                rows_per_file,
+                has_header,
+            },
         ))
         .map_err(PyRuntimeError::new_err)
     })
@@ -135,15 +166,18 @@ pub(crate) fn upload_files(
     use_https: bool,
     show_progress: bool,
 ) -> PyResult<u64> {
+    validate_concurrency("concurrency", concurrency)?;
     py.allow_threads(|| {
         let rt = build_runtime()?;
         rt.block_on(run_upload_pipeline(
-            host,
-            port,
+            HdfsEndpoint {
+                host,
+                port,
+                use_https,
+            },
             file_pairs,
             overwrite,
             concurrency,
-            use_https,
             show_progress,
         ))
         .map_err(PyRuntimeError::new_err)
@@ -157,7 +191,9 @@ pub(crate) fn upload_files(
     hdfs_dir,
     suffix_filter=None,
     recursive=false,
-    use_https=true
+    use_https=true,
+    *,
+    suffix_filters=None
 ))]
 pub(crate) fn list_files(
     py: Python<'_>,
@@ -167,16 +203,24 @@ pub(crate) fn list_files(
     suffix_filter: Option<Vec<String>>,
     recursive: bool,
     use_https: bool,
+    suffix_filters: Option<Vec<String>>,
 ) -> PyResult<Vec<(String, String, u64)>> {
+    let suffix_filter = resolve_alias(
+        suffix_filter,
+        suffix_filters,
+        "suffix_filter, suffix_filters",
+    )?;
     py.allow_threads(|| {
         let rt = build_runtime()?;
         rt.block_on(fetch_hdfs_file_details(
-            host,
-            port,
+            HdfsEndpoint {
+                host,
+                port,
+                use_https,
+            },
             hdfs_dir,
             suffix_filter,
             recursive,
-            use_https,
         ))
         .map_err(PyRuntimeError::new_err)
     })

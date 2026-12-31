@@ -1,10 +1,23 @@
+# Rangkuman hdfs_fast_dl
 
-1. Rangkuman Proyek (hdfs_fast_dl)
+Ekstensi Python ini memakai Rust, PyO3, dan Tokio untuk memindahkan file antara WebHDFS, komputer lokal, dan API HTTP. Target utamanya CPython 3.7 di Linux x86_64. Operasi HDFS membutuhkan tiket Kerberos dan pustaka GSS-API di mesin tujuan.
 
-• Tujuan: Ekstensi Python (cp37 / Linux x86_64) berbasis Rust (PyO3 + Tokio) untuk transfer file berkecepatan tinggi antara HDFS (WebHDFS REST API) dan lokal tanpa bergantung pada JVM/Spark/Hadoop CLI maupun C compiler headers saat cross-compile dari macOS.
-• Autentikasi & Jaringan: Menggunakan libloading untuk memuat libgssapi_krb5.so.2 secara dinamis saat runtime (SPNEGO Kerberos), menggunakan rustls (bebas masalah versi OpenSSL Linux), menonaktifkan proxy (no_proxy), serta mendukung sertifikat SSL self-signed (danger_accept_invalid_certs).
-• 4 Fungsi Utama yang Diekspos ke Python:
-	1. list_files(...): Memindai direktori & sub-direktori HDFS secara rekursif (?op=LISTSTATUS) dengan filter ekstensi file.
-	2. download_and_zip(...): Mengunduh banyak file secara paralel per-chunk (?op=OPEN&offset=...&length=...) dan menggabungkannya ke 1 file .zip berenkripsi AES-256 dengan opsi rename (inner_names).
-	3. download_and_split_rows(...): Mengunduh file (termasuk otomatis streaming decompress .gz), memecahnya berdasarkan jumlah baris (rows_per_file + opsi mempertahankan has_header), lalu mengemas tiap pecahannya ke 1 file .zip berenkripsi AES-256.
-	4. upload_files(...): Mengunggah banyak file lokal ke HDFS secara paralel & async streaming (?op=CREATE&overwrite=...).
+## Fungsi Python
+
+| Fungsi | Hasil |
+| --- | --- |
+| `list_files` | Daftar path, nama file, dan ukuran dalam byte. Mendukung filter akhiran dan pemindaian subdirektori. |
+| `download_and_zip` | Satu ZIP dari beberapa file HDFS. Nilai kembalian menghitung byte sumber. |
+| `download_and_split_rows` | ZIP berisi beberapa bagian sesuai jumlah baris fisik. Mendukung gzip dan pengulangan header. Nilai kembalian menghitung jumlah bagian. |
+| `upload_files` | Mengirim file lokal ke WebHDFS melalui operasi CREATE. Nilai kembalian menghitung byte sumber. |
+| `upload_files_api` | Mengirim multipart POST dengan Bearer token dan mengembalikan daftar tujuan sesuai urutan input. |
+
+## Sebelum dipakai
+
+- Untuk mengaktifkan verifikasi TLS, arahkan `HDFS_FAST_DL_CA_BUNDLE` ke berkas PEM berisi sertifikat CA tepercaya. Tanpa variabel ini, konfigurasi lama menerima sertifikat tidak valid.
+- Untuk ZIP AES-256, isi `password` dan `encryption="aes"`. Penggunaan `password` saja mempertahankan format lama ZipCrypto.
+- Untuk file kosong, `upload_files_api` tetap mengembalikan path tujuan tanpa mengirim POST.
+- API menerima potongan berurutan hingga 4 MiB per POST secara bawaan. Pastikan server menggabungkan potongan dengan benar sebelum mengunggah arsip besar.
+- Sediakan ruang disk untuk semua file sumber dan ZIP baru selama proses berjalan.
+
+Contoh pemanggilan dan cara menjalankan tes tersedia di [README](readme.md).

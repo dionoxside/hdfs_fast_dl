@@ -1,3 +1,4 @@
+use super::client::HdfsEndpoint;
 use crate::core::auth::get_spnego_header;
 use futures_util::stream;
 use reqwest::{
@@ -12,23 +13,20 @@ use tokio::{fs::File, io::AsyncReadExt};
 
 pub(crate) async fn upload_single_file_hdfs(
     client: Client,
-    host: String,
-    port: u16,
+    endpoint: HdfsEndpoint,
     local_path: String,
     hdfs_dest_path: String,
     overwrite: bool,
-    use_https: bool,
     uploaded_counter: Arc<AtomicU64>,
 ) -> Result<u64, String> {
-    let scheme = if use_https { "https" } else { "http" };
-    let nn_url = format!(
-        "{}://{}:{}/webhdfs/v1{}?op=CREATE&overwrite={}",
-        scheme, host, port, hdfs_dest_path, overwrite
-    );
-    let auth = get_spnego_header(&host)?;
+    let mut nn_url = endpoint.url(&hdfs_dest_path, "CREATE")?;
+    nn_url
+        .query_pairs_mut()
+        .append_pair("overwrite", &overwrite.to_string());
+    let auth = get_spnego_header(&endpoint.host)?;
 
     let nn_res = client
-        .put(&nn_url)
+        .put(nn_url)
         .header(AUTHORIZATION, auth)
         .send()
         .await
@@ -77,12 +75,11 @@ pub(crate) async fn upload_single_file_hdfs(
     let dn_res = client
         .put(&datanode_url)
         .header("Content-Type", "application/octet-stream")
+        .header(reqwest::header::CONTENT_LENGTH, file_size)
         .body(body)
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .error_for_status()
-        .map_err(|e| format!("DataNode upload error: {}", e))?;
+        .map_err(|e| format!("DataNode upload error: {}", e.without_url()))?;
 
     if dn_res.status().as_u16() != 201 {
         return Err(format!("Expected 201 Created, got {}", dn_res.status()));

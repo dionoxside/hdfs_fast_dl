@@ -113,24 +113,27 @@ pub(crate) fn get_spnego_header(host: &str) -> Result<HeaderValue, String> {
             ptr::null_mut(),
         );
 
-        if major != 0 && major != 1 {
-            gss_release_name(&mut minor, &mut target_name);
-            return Err(format!(
+        // Release routines may overwrite minor, so capture failures first.
+        let encoded = if major != 0 && major != 1 {
+            Err(format!(
                 "gss_init_sec_context failed (major={}, minor={}). Did you run kinit?",
                 major, minor
-            ));
+            ))
+        } else if out_token.value.is_null() || out_token.length == 0 {
+            Err("GSS-API returned an empty initial token".to_owned())
+        } else {
+            let bytes = std::slice::from_raw_parts(out_token.value.cast::<u8>(), out_token.length);
+            Ok(BASE64.encode(bytes))
+        };
+
+        if !out_token.value.is_null() {
+            gss_release_buffer(&mut minor, &mut out_token);
         }
-
-        let token_slice =
-            std::slice::from_raw_parts(out_token.value as *const u8, out_token.length);
-        let encoded = BASE64.encode(token_slice);
-
-        gss_release_buffer(&mut minor, &mut out_token);
         if !ctx.is_null() {
             gss_delete_sec_context(&mut minor, &mut ctx, ptr::null_mut());
         }
         gss_release_name(&mut minor, &mut target_name);
 
-        HeaderValue::from_str(&format!("Negotiate {}", encoded)).map_err(|e| e.to_string())
+        HeaderValue::from_str(&format!("Negotiate {}", encoded?)).map_err(|e| e.to_string())
     }
 }
