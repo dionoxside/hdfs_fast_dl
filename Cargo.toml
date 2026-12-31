@@ -1,0 +1,23 @@
+[package]
+name = "hdfs_fast_dl"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "hdfs_fast_dl"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.20", features = ["extension-module"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls","multipart"] }
+serde = { version = "1", features = ["derive"] }
+libloading = "0.8"
+base64 = "0.22"
+zip = { version = "2.6", default-features = false, features = ["deflate", "aes-crypto"] }
+flate2 = "1.0"
+futures-util = "0.3"
+mime_guess = "2"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]

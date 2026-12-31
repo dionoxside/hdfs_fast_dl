@@ -1,0 +1,14 @@
+pub(crate) mod api_py;
+pub(crate) mod hdfs_py;
+
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::PyResult;
+use tokio::runtime::{Builder, Runtime};
+
+/// Helper internal untuk membangun Tokio multi-thread runtime
+pub(crate) fn build_runtime() -> PyResult<Runtime> {
+    Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| PyRuntimeError::new_err(format!("Gagal membuat runtime tokio: {}", e)))
+}
