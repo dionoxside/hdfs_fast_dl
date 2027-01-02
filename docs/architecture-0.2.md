@@ -1,0 +1,13 @@
+# Architecture — 0.2.0
+
+Python bindings (`src/bindings`) validate arguments, create an operation and run its future on a process-local Tokio runtime. The calling Python thread releases the GIL while polling and checks Python signals between polls. Each operation owns a cancellation token and resource state. The runtime uses one async worker and up to eight lazy blocking workers; ZIP work is serialized per process.
+
+`src/core/resources.rs` contains cgroup discovery, resource sampling, admission state, reservations and cancellation. A lease accounts for managed payload bytes until dropped. Per-operation hard budget is 1–256 MiB, with a shared 256 MiB process reservation ceiling. Adaptive admission changes a soft window and concurrency, not the hard ceiling; existing leases are not revoked. One idle request may exceed the soft window to preserve progress. Neither reservations nor working-set estimates guarantee OOM avoidance. HTTP/TLS, ZIP metadata, row buffers and page cache are outside the managed payload accounting.
+
+`src/core/error.rs` implements typed error categories and retryability (custom Error struct, not a thiserror dependency). `src/core/http.rs` manages HTTP configuration and reuse; `src/core/auth.rs` handles GSS authentication. `src/hdfs` implements WebHDFS discovery, range reads and upload. Retry applies to download metadata and range reads, not listing or upload. Validated range bytes are counted once. Structured logs are emitted as JSON to stderr by operation state.
+
+`src/pipelines/download.rs` prepares source metadata and staging. `download_zip.rs` runs both standard and split archives; `download_split.rs` delegates to it. Disk mode downloads raw files before ZIP writing. Streaming mode creates lazy readers that fetch one range at a time as the ZIP writer consumes input; no producer queue, parallel prefetch, reorder buffer or disk spill. Both stage a seekable ZIP next to the destination and publish after finalization. `src/archive/zip_builder.rs` handles compression/encryption and publication; `row_splitter.rs` decodes gzip when appropriate and writes physical lines into successive entries. The split path bounds individual lines and headers, but is not CSV-aware.
+
+`src/api/uploader.rs` preserves the multipart POST contract. Local cancellation cannot roll back accepted remote bytes. No upload retry/resume is implemented. Cancellation is cooperative, not instantaneous during blocking calls, and forced process death can leave staging files.
+
+Design priorities for small Podman containers: bounded reservations, one compression job, conservative concurrency and measurement before tuning. Hybrid spill and concurrent streaming prefetch are deferred. See README for API defaults and operational caveats.

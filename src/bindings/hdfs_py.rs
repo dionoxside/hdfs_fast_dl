@@ -29,6 +29,10 @@ fn resolve_alias<T>(old: Option<T>, new: Option<T>, names: &str) -> PyResult<Opt
     }
 }
 
+/// Download WebHDFS files into a local ZIP; return total source bytes.
+/// Disk mode stages raw files; streaming reads one range at a time.
+/// memory_budget_mb bounds managed payload reservations, not total RAM.
+/// See README for keyword-only resource, retry and cancellation options.
 #[pyfunction]
 #[pyo3(signature = (
     host,
@@ -96,6 +100,10 @@ pub(crate) fn download_and_zip(
     run(py, op, run_standard_pipeline(request))
 }
 
+/// Split plain or gzip sources by physical lines into a ZIP; return part count.
+/// Repeat the first line of each source when has_header=True.
+/// Both disk and sequential streaming modes are supported.
+/// Not a CSV-aware parser; individual lines and headers are bounded.
 #[pyfunction]
 #[pyo3(signature = (
     host,
@@ -180,6 +188,8 @@ pub(crate) fn download_and_split_rows(
     )
 }
 
+/// Upload local files to WebHDFS; return uploaded bytes.
+/// Supports resource admission and cooperative cancellation, not automatic retry.
 #[pyfunction]
 #[pyo3(signature = (
     host,
@@ -233,6 +243,8 @@ pub(crate) fn upload_files(
     )
 }
 
+/// List WebHDFS files as (path, filename, size_bytes) tuples.
+/// Use suffix_filter or suffix_filters, not both.
 #[pyfunction]
 #[pyo3(signature = (
     host,

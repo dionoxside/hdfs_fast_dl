@@ -4,6 +4,9 @@ use crate::core::resources::CancellationToken;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+/// Upload local files using multipart POST; return destinations in input order.
+/// Empty files are skipped. No automatic retry or remote rollback.
+/// API chunk size is fixed; memory budget must accommodate it.
 #[pyfunction]
 #[pyo3(signature = (
     files,

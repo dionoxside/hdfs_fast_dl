@@ -9,7 +9,7 @@ The deployment target is CPython 3.7 on Linux x86_64. The pinned PyO3 version su
 - **Zero-JVM & Zero-Hadoop CLI Dependency:** Communicates directly with WebHDFS REST API (`http` / `https`).
 - **Dynamic Kerberos (SPNEGO):** Loads system `libgssapi_krb5.so.2` at runtime via `libloading` (uses active `kinit` ticket).
 - **Parallel Chunked Download:** Splits large HDFS files into byte-range chunks (`offset` & `length`) downloaded concurrently within the resource budget.
-- **Auto Gzip Decompression & Row Splitting:** Streams `.gz` / `.gzip` or plain text files line-by-line with memory proportional to the longest line and header. It can repeat a header in every part and supports legacy ZipCrypto and AES-128/192/256.
+- **Auto Gzip Decompression & Row Splitting:** Streams `.gz` / `.gzip` or plain text files line-by-line with bounded physical-line and header buffers. It can repeat a header in every part and supports legacy ZipCrypto and AES-128/192/256.
 - **Jupyter-Friendly Live Progress:** Streams real-time progress bars directly to Python's `sys.stdout` (`builtins.print(..., flush=True)`).
 - **Cross-Compiled Wheel (`manylinux_2_17_x86_64`):** Built on macOS using `maturin` + `zig` targeting Python 3.7 on Linux without needing local Kerberos/OpenSSL C headers.
 
@@ -214,7 +214,7 @@ hdfs.download_and_zip(
 
 Both use a staged seekable ZIP file because the ZIP writer needs to finalize headers and central directory; neither streams unfinished ZIP bytes into the external API. Previous destination remains intact until final rename. Streaming works with regular files and the line-based Gzip/CSV split path. In row splitting, the header and any individual physical line are capped at min(8 MiB, half the configured memory budget); exceeding it raises ResourceError instead of allocating an unbounded buffer. Multiline CSV fields are still not supported. Hybrid disk spill is not implemented.
 
-Encryption accepts either a string or the Python string enum `Encryption.NONE`, `ZIPCRYPTO` (alias `ZCRYPTO`), `AES128`, `AES192`, `AES256` (`AES` alias). String forms include "none", "zipcrypto", "zcrypto", "aes128", "aes192", "aes256", "aes". A password alone defaults to ZipCrypto for compatibility. Explicit NONE with a password, encryption without password, and empty password are rejected. ZipCrypto is weak legacy encryption, not a security recommendation; AES ZIP requires compatible extraction software. Unsupported algorithms are not silently substituted.
+Encryption accepts either a string or the Python string enum `Encryption.NONE`, `ZIPCRYPTO` (alias `ZCRYPTO`), `AES128`, `AES192`, `AES256` (`AES` alias). String forms include "none", "zipcrypto", "zcrypto", "standard", "aes128", "aes192", "aes256", "aes". A password alone defaults to ZipCrypto for compatibility. Explicit NONE with a password, encryption without password, and empty password are rejected. ZipCrypto is weak legacy encryption, not a security recommendation; AES ZIP requires compatible extraction software. AES names also accept hyphen/underscore variants and case-insensitive spelling. Unsupported algorithms are not silently substituted.
 
 ### Retry, error handling and cancellation
 
@@ -259,3 +259,93 @@ python3.7 examples/benchmark_zip.py --host namenode.corp.local --port 9871 --pat
 ```
 
 Compare duration, peak process RSS, average process CPU cores, output size and each ZIP entry SHA-256. Inspect cgroup JSON samples and Podman stats for total container usage. Repeat on representative files, with identical compression and other ETL workloads, before choosing the default; these results are not a substitute for real HDFS/API validation.
+
+## Complete parameter reference (0.2.0)
+
+All functions are synchronous from Python's perspective. The Rust runtime performs asynchronous I/O internally. Parameters after `*` are keyword-only. Sizes named `_mb` use MiB (1,048,576 bytes).
+
+### Shared download parameters
+
+Both `download_and_zip` and `download_and_split_rows` accept:
+
+| Parameter | Python type | Default | Meaning |
+|---|---|---|---|
+| host | str | required | WebHDFS hostname |
+| port | int | required | WebHDFS port (0–65535) |
+| hdfs_paths | list[str] | required | Source paths; use immutable completed files |
+| output_zip_path | str | required | Local destination ZIP |
+| inner_names | list[str] or None | None | Optional names by source index; missing or blank names use source names |
+| chunk_size_mb | int | 16 | Positive range size, clamped to hard budget |
+| concurrency | int | 8 | Positive requested concurrency; scheduling caps active tasks at 64 and adaptive mode may lower it |
+| compression_level | int | 6 | 0 stores bytes; 1–9 use Deflate |
+| password | str or None | None | Nonempty password for encrypted ZIP |
+| encryption | str, Encryption or None | None | None selects plain ZIP or legacy ZipCrypto if password supplied |
+| use_https | bool | True | Use HTTPS for WebHDFS |
+| show_progress | bool | True | Python stdout progress |
+| zip_mode | str | disk | Keyword-only: disk or streaming |
+| memory_budget_mb | int | 64 | Keyword-only: managed payload reservation, 1–256 MiB |
+| adaptive | bool | True | Keyword-only: enable adaptive admission |
+| download_retries | int | 3 | Keyword-only: additional attempts, 0–10 |
+| log_json | bool | False | Keyword-only: structured stderr events |
+| cancel_token | CancellationToken or None | None | Keyword-only: cooperative cancellation |
+
+`download_and_zip` returns an integer total of source bytes, not ZIP size. It preserves source bytes, including compressed `.gz` files. `download_and_split_rows` returns the number of generated ZIP entries (parts), not bytes or rows. It decompresses `.gz`/`.gzip` by filename extension and splits each source independently.
+
+### Split-only parameters
+
+| Parameter | Type | Default | Meaning |
+|---|---|---|---|
+| inner_name | list[str] or None | None | Legacy positional spelling; do not combine with keyword-only inner_names |
+| rows_per_file | int | 500000 | Positive number of physical data lines per part, excluding repeated header |
+| has_header | bool | True | Treat first physical line of each source as header |
+
+```python
+import hdfs_fast_dl as hdfs
+
+parts = hdfs.download_and_split_rows(
+    host="namenode.corp.local", port=9871,
+    hdfs_paths=["/data/report.csv.gz"],
+    output_zip_path="report.zip", inner_names=["report.csv"],
+    rows_per_file=500_000, has_header=True,
+    chunk_size_mb=4, concurrency=2, compression_level=1,
+    zip_mode="streaming", memory_budget_mb=32, adaptive=True,
+    download_retries=3, log_json=True, show_progress=False,
+    encryption=hdfs.Encryption.NONE,
+)
+print("ZIP parts:", parts)
+```
+
+A source with 1,200,000 data lines produces three entries containing 500,000, 500,000 and 200,000 data lines respectively, plus a header in each. Rows are not accumulated into a list. Each physical line and header is limited to min(8 MiB, half the configured budget); their buffers and decoder overhead are additional to managed range reservations. Empty and header-only sources produce no entries. This is not a CSV parser: ensure the export pipeline does not contain quoted embedded newlines. Use unique output names for multiple sources to avoid ambiguous ZIP entries.
+
+### Listing and uploads
+
+| Function | Required parameters | Optional parameters and defaults | Return |
+|---|---|---|---|
+| list_files | host: str, port: int, hdfs_dir: str | suffix_filter=None, recursive=False, use_https=True; keyword-only suffix_filters=None, log_json=False, cancel_token=None | list of (path, filename, size_bytes) tuples |
+| upload_files | host: str, port: int, file_pairs: list of (local, HDFS path) | overwrite=True, concurrency=4, use_https=True, show_progress=True; keyword-only memory_budget_mb=64, adaptive=True, log_json=False, cancel_token=None | int uploaded bytes |
+| upload_files_api | files: list of (local, destination), url_upload: str, token: str, site_url: str | chunk_size_mb=4, max_concurrency=4; keyword-only memory_budget_mb=64, adaptive=True, log_json=False, cancel_token=None | list of destination strings in input order |
+
+Listing has no public memory budget or retry parameter. Uploads do not accept `zip_mode` or `download_retries`. API uploads do not accept `use_https`; the URL determines the scheme. Supply only one suffix-filter spelling. The token must not include the Bearer prefix. Uploads are not transactional and no automatic upload retry is provided.
+
+### Monitoring and cancellation API
+
+`resource_snapshot()` takes no arguments and returns a dictionary; see Resource controls above for keys and units. `CancellationToken()` creates a fresh token; `token.cancel()` requests cancellation and returns None; `token.cancelled` is a boolean property (not a method). Do not reuse a cancelled token for a new operation.
+
+### Troubleshooting and tuning
+
+| Symptom | What to check |
+|---|---|
+| CPU throttling or slow compression | Try level 1 or 0, especially for already compressed inputs; compare actual end-to-end time and ZIP size |
+| High memory usage | Inspect cgroup current/working estimate and process RSS; lower budget and concurrency, account for Python/Arrow/JVM and page cache |
+| Slow streaming over high-latency HDFS | Compare disk mode; streaming has no parallel prefetch |
+| ResourceError during split | Inspect physical line/header size and configured budget; do not blindly raise budget on a small pod |
+| Authentication failure | Verify ticket with klist and system GSS library; do not log credentials |
+| TLS failure | Configure a valid CA bundle before requests; do not disable verification as a troubleshooting default |
+| Missing cgroup metrics | None indicates unavailable/unlimited readings; static reservation limits still apply |
+| Interrupted operation | Check local output and remote upload state; forced termination can leave temporary files |
+
+For 0.5 vCPU / 1.5 GB RAM start with 32 MiB, chunk 4 MiB, concurrency 2 and level 1. These are benchmark candidates, not guaranteed safe limits. Streaming is sequential regardless of requested concurrency; disk mode can benefit from multiple ranges. A 32 MiB budget does not imply 32 MiB peak RSS. Benchmark with the same immutable inputs, compression level and background workload.
+
+### Migration from 0.1.0
+
+Existing positional arguments remain accepted. Disk remains the default ZIP mode, but adaptive admission and three download retries are enabled by default in 0.2.0; use `adaptive=False, download_retries=0` for static admission and no retries on downloads (hard reservation limits still apply). Existing RuntimeError handlers catch typed operational errors. Legacy password-only ZipCrypto, encryption="aes", inner_name and suffix_filter remain supported. New validation and bounded row lengths can reject inputs that previously ran. Restart Jupyter after reinstalling a wheel. See [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/architecture-0.2.md).

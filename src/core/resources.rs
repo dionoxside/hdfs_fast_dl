@@ -18,6 +18,7 @@ const GLOBAL_MIB: usize = 256;
 static GLOBAL: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// One-shot cooperative cancellation token shared between Python threads.
 #[pyclass]
 #[derive(Clone, Default)]
 pub(crate) struct CancellationToken {
@@ -29,9 +30,11 @@ impl CancellationToken {
     fn new() -> Self {
         Self::default()
     }
+    /// Request cooperative cancellation.
     fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
     }
+    /// Whether cancellation has been requested.
     #[getter]
     fn cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
@@ -474,6 +477,7 @@ fn adapt(s: &mut State, max: usize, budget: usize) {
         s.low = 0;
     }
 }
+/// Return cgroup and process resource counters; unavailable values are None.
 #[pyfunction]
 pub(crate) fn resource_snapshot(py: Python<'_>) -> PyResult<PyObject> {
     let s = sample();
