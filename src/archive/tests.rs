@@ -1,6 +1,10 @@
+use crate::core::resources::Operation;
+fn op() -> Arc<Operation> {
+    Operation::new(64, false, 0, false, None, 1).unwrap()
+}
 use super::{
     row_splitter::{write_split_rows_to_zip, RowSplit},
-    zip_builder::{write_archive, write_files, ArchiveOptions},
+    zip_builder::{write_archive, write_reader, ArchiveOptions},
 };
 use flate2::{write::GzEncoder, Compression};
 use std::{
@@ -29,7 +33,7 @@ fn split_multimember_gzip_with_header_and_unterminated_last_row() {
     let counter = Arc::new(AtomicU64::new(0));
     let parts = write_split_rows_to_zip(
         &mut zip,
-        src.path(),
+        File::open(src.path()).unwrap(),
         "result.csv.Gz",
         None,
         &RowSplit {
@@ -38,6 +42,7 @@ fn split_multimember_gzip_with_header_and_unterminated_last_row() {
         },
         &ArchiveOptions::new(3, None, None).unwrap(),
         &counter,
+        &op(),
     )
     .unwrap();
     assert_eq!(parts, 2);
@@ -66,10 +71,10 @@ fn corrupt_gzip_preserves_previous_output() {
         let stage = tempfile::tempdir_in(folder.path()).unwrap();
         let raw = stage.path().join("0");
         fs::write(&raw, b"invalid gzip stream").unwrap();
-        let result = write_archive(stage.path(), output.to_str().unwrap(), |zip| {
+        let result = write_archive(stage.path(), output.to_str().unwrap(), &op(), |zip| {
             write_split_rows_to_zip(
                 zip,
-                &raw,
+                File::open(&raw).unwrap(),
                 "rows.gz",
                 None,
                 &RowSplit {
@@ -78,6 +83,7 @@ fn corrupt_gzip_preserves_previous_output() {
                 },
                 &ArchiveOptions::new(0, None, None).unwrap(),
                 &Arc::new(AtomicU64::new(0)),
+                &op(),
             )
         });
         assert!(result.is_err());
@@ -96,13 +102,14 @@ fn write_store_and_deflate_with_custom_names_and_exact_counter() {
         let bytes = b"hello\x00\xff";
         fs::write(&raw, bytes).unwrap();
         let counter = Arc::new(AtomicU64::new(0));
-        write_archive(stage.path(), output.to_str().unwrap(), |zip| {
-            write_files(
+        write_archive(stage.path(), output.to_str().unwrap(), &op(), |zip| {
+            write_reader(
                 zip,
-                vec![(raw, "source".into())],
-                &["renamed.bin".into()],
+                File::open(raw).unwrap(),
+                "renamed.bin",
                 &ArchiveOptions::new(level, None, None).unwrap(),
-                counter.clone(),
+                &counter,
+                &op(),
             )
         })
         .unwrap();
@@ -129,4 +136,37 @@ fn explicit_aes_archive_round_trips() {
     assert!(file.encrypted());
     file.read_to_end(&mut contents).unwrap();
     assert_eq!(contents, b"example");
+}
+
+#[test]
+fn all_encryption_modes_round_trip() {
+    for mode in [
+        "none",
+        "zipcrypto",
+        "zcrypto",
+        "aes128",
+        "aes192",
+        "aes256",
+        "aes",
+    ] {
+        let password = if mode == "none" {
+            None
+        } else {
+            Some("password".to_string())
+        };
+        let opt = ArchiveOptions::new(1, password, Some(mode.into())).unwrap();
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer.start_file("data", opt.file_options()).unwrap();
+        writer.write_all(b"test payload").unwrap();
+        let mut archive = ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let mut file = if mode == "none" {
+            archive.by_index(0).unwrap()
+        } else {
+            archive.by_index_decrypt(0, b"password").unwrap()
+        };
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"test payload", "{}", mode);
+    }
+    assert!(ArchiveOptions::new(1, Some("password".into()), Some("none".into())).is_err());
 }

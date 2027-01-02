@@ -371,7 +371,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hdfs_fast_dl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -381,6 +381,7 @@ dependencies = [
  "pyo3",
  "reqwest",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "zip",

@@ -8,8 +8,8 @@ The deployment target is CPython 3.7 on Linux x86_64. The pinned PyO3 version su
 
 - **Zero-JVM & Zero-Hadoop CLI Dependency:** Communicates directly with WebHDFS REST API (`http` / `https`).
 - **Dynamic Kerberos (SPNEGO):** Loads system `libgssapi_krb5.so.2` at runtime via `libloading` (uses active `kinit` ticket).
-- **Parallel Chunked Download:** Splits large HDFS files into byte-range chunks (`offset` & `length`) downloaded concurrently across Tokio worker threads.
-- **Auto Gzip Decompression & Row Splitting:** Streams `.gz` / `.gzip` or plain text files line-by-line with memory proportional to the longest line and header. It can repeat a header in every part and use AES-256 when requested.
+- **Parallel Chunked Download:** Splits large HDFS files into byte-range chunks (`offset` & `length`) downloaded concurrently within the resource budget.
+- **Auto Gzip Decompression & Row Splitting:** Streams `.gz` / `.gzip` or plain text files line-by-line with memory proportional to the longest line and header. It can repeat a header in every part and supports legacy ZipCrypto and AES-128/192/256.
 - **Jupyter-Friendly Live Progress:** Streams real-time progress bars directly to Python's `sys.stdout` (`builtins.print(..., flush=True)`).
 - **Cross-Compiled Wheel (`manylinux_2_17_x86_64`):** Built on macOS using `maturin` + `zig` targeting Python 3.7 on Linux without needing local Kerberos/OpenSSL C headers.
 
@@ -49,7 +49,7 @@ export HDFS_FAST_DL_CA_BUNDLE=/path/to/company-ca.pem
 
 For AES-256, pass both `password` and `encryption="aes"`. A password alone retains the legacy ZipCrypto format. Omit both options for a plain ZIP. Unsupported encryption names raise `ValueError`.
 
-The download pipelines stage all source files and a new ZIP beside the output. Allow enough disk space for both. The destination is replaced only after the ZIP has been finalized and flushed. Concurrent successful calls targeting the same output can still replace each other's results.
+The default disk pipelines stage all source files and a new ZIP beside the output. Allow enough disk space for both. The opt-in streaming mode stages only the ZIP. The destination is replaced only after the ZIP has been finalized and flushed. Concurrent successful calls targeting the same output can still replace each other's results.
 
 ## Python API Reference & Usage
 
@@ -168,3 +168,94 @@ python3.7 -m unittest discover -s tests -v
 ```
 
 Tests use temporary files and loopback HTTP servers. Live Kerberos and the remote API require separate integration checks.
+
+## Low-resource Podman / Cloudera profile (0.2.0)
+
+The following example targets a **0.5 vCPU, 1.5 GB RAM** container. It is a conservative starting point, not a performance guarantee. Existing positional arguments remain valid; new options are keyword-only.
+
+```python
+import hdfs_fast_dl as hdfs
+
+print(hdfs.resource_snapshot())  # missing cgroup / RSS values are None
+
+hdfs.download_and_zip(
+    host="namenode.corp.local",
+    port=9871,
+    hdfs_paths=["/user/data/report.csv"],
+    output_zip_path="report.zip",
+    chunk_size_mb=4,
+    concurrency=2,
+    compression_level=1,
+    zip_mode="streaming",         # opt-in; "disk" remains default
+    memory_budget_mb=32,
+    adaptive=True,
+    download_retries=3,           # initial attempt + up to 3 retries
+    encryption=hdfs.Encryption.NONE,
+    log_json=True,
+    show_progress=False,
+)
+```
+
+### Resource controls
+
+- `memory_budget_mb=64` (1–256 MiB): hard reservation limit for managed HDFS range and API multipart payload buffers per operation; a shared 256 MiB reservation limit across calls in the same process. This is **not a total RAM/RSS limit**. Python, Tokio, TLS/HTTP buffers, filesystem page cache, Gzip/ZIP buffers, file metadata, allocator overhead and other processes consume additional memory. HDFS upload reserves a nominal 1 MiB per active file; HTTP and Tokio may hold additional buffers. A very large list of files or ZIP entries still costs metadata memory.
+- `adaptive=True`: checks Linux cgroup v1/v2 memory and CPU limits (including visible ancestors) roughly every second. Working-set estimate is usage minus inactive file cache; it is an estimate, not available RAM. Quota at or below 1 CPU caps admission to two concurrent chunks/files. At 80% working/limit pressure, halve admission concurrency and soft byte window; at 90%, reduce to one chunk and a quarter of the configured budget. If cumulative cgroup throttled time increases by at least 20% of the sampling interval, reduce admission to one; this is a heuristic (can exceed 100% for aggregated threads), not CPU utilization. Recover gradually after three samples below 70% memory pressure and low throttling (below 5% or unavailable). In-flight leases finish naturally; one otherwise-idle chunk can exceed the soft window, never the hard reservation limit. If metrics are absent, fall back to static limits. Adaptive control does not reclaim memory from other applications or guarantee against OOM.
+- `chunk_size_mb`: for HDFS downloads the requested range size is clamped to the configured hard budget; API multipart size is never changed automatically. If the API chunk exceeds the budget, the call fails validation before POST.
+- `resource_snapshot()`: dictionary of cgroup `memory_limit_bytes`, `memory_current_bytes`, `memory_working_estimate_bytes`, `cpu_quota`, cumulative `cpu_usage_us`, `cpu_throttled_us`, and process `process_rss_bytes`. Values may be None when unavailable; CPU counters can be from the limiting visible cgroup, not just this process. Calculate CPU cores consumed from delta usage / delta wall time in microseconds. The cgroup selected for memory reporting is the most pressured visible finite ancestor.
+- `log_json=True`: JSON lines to process stderr; events include operation start/finish, periodic resource samples, adaptive adjustments, HDFS retries, typed failures and published ZIP. `operation_id` identifies a call within a process. No token, password, URL, delegation token, response body, or HDFS path is intentionally written to structured logs. `show_progress` is independent. Start at 32–64 MiB with concurrency 2 and measure; more concurrency may worsen throughput at 0.5 vCPU.
+- Runtime and HTTP connection pools are reused per Python process. Runtime uses one Tokio worker and up to eight lazily created blocking worker threads for I/O/auth/compression; at most one ZIP compression job per process. CPU quota still governs all threads. The extension rejects use in a forked child if the parent initialized the runtime; import/initialize in the child before use or use a spawn-based worker. Do not fork an active ETL.
+
+### ZIP modes
+
+| Mode | Temporary disk | Download/ZIP processing | Trade-off |
+|---|---|---|---|
+| `disk` (default) | complete raw files + staged ZIP | parallel bounded range GETs; compression after download | higher disk use; can be faster on high-latency HDFS |
+| `streaming` | staged ZIP only | one validated range at a time, then ZIP writer consumes it before the next range | less disk and payload RAM; no overlap/prefetch, potentially slower on high-latency HDFS |
+
+Both use a staged seekable ZIP file because the ZIP writer needs to finalize headers and central directory; neither streams unfinished ZIP bytes into the external API. Previous destination remains intact until final rename. Streaming works with regular files and the line-based Gzip/CSV split path. In row splitting, the header and any individual physical line are capped at min(8 MiB, half the configured memory budget); exceeding it raises ResourceError instead of allocating an unbounded buffer. Multiline CSV fields are still not supported. Hybrid disk spill is not implemented.
+
+Encryption accepts either a string or the Python string enum `Encryption.NONE`, `ZIPCRYPTO` (alias `ZCRYPTO`), `AES128`, `AES192`, `AES256` (`AES` alias). String forms include "none", "zipcrypto", "zcrypto", "aes128", "aes192", "aes256", "aes". A password alone defaults to ZipCrypto for compatibility. Explicit NONE with a password, encryption without password, and empty password are rejected. ZipCrypto is weak legacy encryption, not a security recommendation; AES ZIP requires compatible extraction software. Unsupported algorithms are not silently substituted.
+
+### Retry, error handling and cancellation
+
+Only WebHDFS download metadata/range GETs are retried (timeouts/network failures, short range bodies, HTTP 429/500/502/503/504), with exponential backoff and bounded jitter. A range contributes to progress only after validation and successful write/receipt; retries do not append duplicate bytes. Permanent HTTP failures (e.g. 403/404), authentication failures and unexpected oversized responses fail immediately. Source paths should refer to immutable completed data; size checks are not end-to-end source checksums. No automatic retries or resume for multipart POST or WebHDFS CREATE, because remote partial state/idempotency is not guaranteed.
+
+```python
+import threading
+import hdfs_fast_dl as hdfs
+
+token = hdfs.CancellationToken()
+# A different thread could call token.cancel() to stop this operation.
+try:
+    hdfs.download_and_zip("namenode.corp.local", 9871, ["/data/file.csv"],
+                          "report.zip", cancel_token=token, zip_mode="streaming")
+except hdfs.CancelledError:
+    print("Cancelled; unpublished staged files removed.")
+except hdfs.HttpError as exc:
+    print("HTTP failure:", exc)
+except hdfs.HdfsFastDlError as exc:
+    print("ETL failed:", exc)
+```
+
+`CancellationToken` is one-shot, thread safe and optional on all public operations. A pre-cancelled token fails before work (empty API inputs remain a no-op). Ctrl+C on the Python main thread triggers cooperative cancellation and waits for cleanup, then propagates KeyboardInterrupt. ZIP cancellation is checked at each read/row/before publish; blocking system I/O, GSS calls and ZIP finalization cannot always be interrupted instantly. Once final rename completes, publication is committed. Remote uploads may have already written data; cancellation does not roll them back. SIGKILL/OOM cannot guarantee cleanup.
+
+Public error subclasses of `HdfsFastDlError` (itself a RuntimeError) include `NetworkError`, `HttpError`, `IntegrityError`, `ArchiveError`, `AuthenticationError`, `ResourceError`, `CancelledError`, and `LocalIoError`. Old `except RuntimeError` code still works. Argument validation uses ValueError (and Python's own TypeError/OverflowError for invalid argument types).
+
+### Integration tests
+
+```bash
+# Installed CPython 3.7 extension / wheel
+python3.7 -m unittest discover -s tests -p test_python.py -v
+PYTHON=python3.7 bash tests/run_webhdfs.sh
+```
+
+The WebHDFS script builds an isolated test-only GSS library into a temporary directory and uses it exclusively for localhost tests; never set its library path for real HDFS. It exercises the unchanged production binary without using a real credential. The cgroup tests use synthetic v1/v2 fixtures. Real resource measurements, Kerberos, and external API reassembly must still be validated on the target Podman container.
+
+To compare modes on the actual resource-limited pod, run this twice with the same immutable input and a new output path each time, replacing the host/path with yours:
+
+```bash
+python3.7 examples/benchmark_zip.py --host namenode.corp.local --port 9871 --path /data/report.csv --output bench-disk.zip --mode disk
+python3.7 examples/benchmark_zip.py --host namenode.corp.local --port 9871 --path /data/report.csv --output bench-stream.zip --mode streaming
+```
+
+Compare duration, peak process RSS, average process CPU cores, output size and each ZIP entry SHA-256. Inspect cgroup JSON samples and Podman stats for total container usage. Repeat on representative files, with identical compression and other ETL workloads, before choosing the default; these results are not a substitute for real HDFS/API validation.

@@ -50,3 +50,35 @@ pub(crate) fn spawn_byte_progress_monitor(
         }
     })
 }
+
+/// Abort the progress task on *every* exit path (including failure).
+pub(crate) struct Monitor(tokio::task::JoinHandle<()>);
+impl Monitor {
+    pub fn new(label: &'static str, counter: Arc<AtomicU64>, total: u64, interval: u64) -> Self {
+        Self(spawn_byte_progress_monitor(
+            label,
+            counter,
+            Arc::new(AtomicBool::new(false)),
+            total,
+            interval,
+        ))
+    }
+    pub fn rows(counter: Arc<AtomicU64>) -> Self {
+        Self(tokio::spawn(async move {
+            let mut previous = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let rows = counter.load(Ordering::Relaxed);
+                if rows != previous {
+                    py_print_progress(&format!("[ZIP ROWS] {} rows", rows));
+                    previous = rows;
+                }
+            }
+        }))
+    }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}

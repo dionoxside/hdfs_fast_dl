@@ -120,6 +120,49 @@ class ApiTests(unittest.TestCase):
                 self.upload(**options)
         self.assertFalse(self.server.requests)
 
+    def test_budget_does_not_change_multipart_chunk_size(self):
+        self.path.write_bytes(b"a" * (4 * MIB + 1))
+        with self.assertRaises(ValueError):
+            self.upload(memory_budget_mb=2)
+        self.assertEqual(self.server.requests, [])
+        self.upload(memory_budget_mb=4, adaptive=True)
+        self.assertEqual([len(f["file"][2]) for _, f in self.server.requests], [4 * MIB, 1])
+
+    def test_typed_http_and_local_errors(self):
+        with self.assertRaises(hdfs.LocalIoError):
+            self.upload()
+        self.path.write_bytes(b"a")
+        self.server.status = 403
+        with self.assertRaises(hdfs.HttpError):
+            self.upload()
+        self.assertTrue(issubclass(hdfs.HttpError, RuntimeError))
+
+    def test_cancelled_before_start(self):
+        self.path.write_bytes(b"a")
+        token = hdfs.CancellationToken()
+        token.cancel()
+        self.assertTrue(token.cancelled)
+        with self.assertRaises(hdfs.CancelledError):
+            self.upload(cancel_token=token)
+        self.assertFalse(self.server.requests)
+
+    def test_fork_after_initialization_is_rejected(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("fork available only on Unix")
+        self.path.write_bytes(b"x")
+        self.upload()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                self.upload()
+            except RuntimeError as exc:
+                os._exit(0 if "fork" in str(exc) else 2)
+            except BaseException:
+                os._exit(3)
+            os._exit(4)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(status, 0)
+
     def test_bad_ca_bundle_stops_upload(self):
         self.path.write_bytes(b"")
         with patch.dict(os.environ, {"HDFS_FAST_DL_CA_BUNDLE": str(self.path)}):
@@ -153,6 +196,14 @@ class BindingTests(unittest.TestCase):
                     func(*self.args, **options)
         with self.assertRaises(ValueError):
             hdfs.upload_files("127.0.0.1", 1, [], concurrency=0)
+
+    def test_encryption_enum_and_resource_snapshot(self):
+        self.assertEqual(hdfs.Encryption.AES, hdfs.Encryption.AES256)
+        for mode in [hdfs.Encryption.AES128, hdfs.Encryption.ZIPCRYPTO]:
+            with self.assertRaisesRegex(RuntimeError, "hdfs_paths"):
+                hdfs.download_and_zip(*self.args, password="demo", encryption=mode)
+        self.assertIn("cpu_quota", hdfs.resource_snapshot())
+        self.assertIn("memory_current_bytes", hdfs.resource_snapshot())
 
     def test_reject_invalid_archive_settings(self):
         for options in [{"compression_level": 10}, {"encryption": "aes"},

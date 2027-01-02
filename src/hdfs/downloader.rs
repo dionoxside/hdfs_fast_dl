@@ -1,11 +1,16 @@
 use super::client::HdfsEndpoint;
-use crate::core::auth::get_spnego_header;
+use crate::core::{
+    auth::spnego_header,
+    error::{Error, Kind, Result},
+    resources::{Lease, Operation},
+};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::{
     header::{AUTHORIZATION, LOCATION},
     Client,
 };
 use std::{
-    io::SeekFrom,
+    io::{Read, SeekFrom},
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -13,175 +18,195 @@ use std::{
     },
 };
 use tokio::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{AsyncSeekExt, AsyncWriteExt},
-    sync::{Mutex, Semaphore},
-    task::JoinSet,
+    runtime::Handle,
+    sync::Mutex,
 };
 
-async fn download_chunk(
-    client: Client,
-    endpoint: HdfsEndpoint,
-    hdfs_path: String,
+async fn fetch_chunk(
+    client: &Client,
+    endpoint: &HdfsEndpoint,
+    path: &str,
     offset: u64,
     length: u64,
-    out_file: Arc<Mutex<File>>,
-    downloaded_counter: Arc<AtomicU64>,
-) -> Result<(), String> {
-    let mut nn_url = endpoint.url(&hdfs_path, "OPEN")?;
-    nn_url
-        .query_pairs_mut()
+) -> Result<Vec<u8>> {
+    let mut url = endpoint.url(path, "OPEN")?;
+    url.query_pairs_mut()
         .append_pair("offset", &offset.to_string())
         .append_pair("length", &length.to_string());
-    let auth = get_spnego_header(&endpoint.host)?;
-
-    let nn_res = client
-        .get(nn_url)
-        .header(AUTHORIZATION, auth)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    if nn_res.status().as_u16() != 307 {
-        return Err(format!("Expected 307 redirect, got {}", nn_res.status()));
+    let auth = spnego_header(&endpoint.host).await?;
+    let nn = client.get(url).header(AUTHORIZATION, auth).send().await?;
+    if nn.status().as_u16() != 307 {
+        return Err(Error::http(nn.status(), "expected 307 NameNode redirect"));
     }
-
-    let datanode_url = nn_res
+    let location = nn
         .headers()
         .get(LOCATION)
-        .ok_or("Missing Location header in 307 redirect")?
+        .ok_or_else(|| Error::new(Kind::Integrity, "Missing Location in 307 redirect"))?
         .to_str()
-        .map_err(|e| e.to_string())?
-        .to_string();
-
-    let dn_res = client
-        .get(&datanode_url)
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
-
-    let bytes = checked_chunk(dn_res, offset, length).await?;
-
-    let mut file = out_file.lock().await;
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|e| e.to_string())?;
-    file.write_all(&bytes).await.map_err(|e| e.to_string())?;
-
-    downloaded_counter.fetch_add(length, Ordering::Relaxed);
-    Ok(())
+        .map_err(|_| Error::new(Kind::Integrity, "Invalid Location header"))?;
+    let dn = client.get(location).send().await?;
+    checked_chunk(dn, offset, length).await
 }
-
 async fn checked_chunk(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     offset: u64,
     length: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>> {
     if response.status() != reqwest::StatusCode::OK {
-        return Err(format!(
-            "DataNode returned {} at offset {}",
+        return Err(Error::http(
             response.status(),
-            offset
+            &format!("DataNode offset {}", offset),
         ));
     }
-    let mut response = response;
     let mut bytes = Vec::new();
-    while let Some(block) = response
-        .chunk()
-        .await
-        .map_err(|e| e.without_url().to_string())?
-    {
-        if block.len() as u64 > length - bytes.len() as u64 {
-            return Err(format!(
-                "DataNode sent more than {} bytes at offset {}",
-                length, offset
+    let len = usize::try_from(length).map_err(|_| Error::new(Kind::Resource, "Chunk too large"))?;
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| Error::new(Kind::Resource, "Cannot allocate download buffer"))?;
+    while let Some(block) = response.chunk().await? {
+        if block.len() > len - bytes.len() {
+            return Err(Error::new(
+                Kind::Integrity,
+                format!(
+                    "DataNode sent more than {} bytes at offset {}",
+                    length, offset
+                ),
             ));
         }
         bytes.extend_from_slice(&block);
     }
-    if bytes.len() as u64 != length {
-        return Err(format!(
-            "Incomplete chunk at offset {}: expected {} bytes, received {}",
-            offset,
-            length,
-            bytes.len()
+    if bytes.len() != len {
+        return Err(Error::transient(
+            Kind::Integrity,
+            format!(
+                "Incomplete chunk at offset {}: expected {}, received {}",
+                offset,
+                length,
+                bytes.len()
+            ),
         ));
     }
     Ok(bytes)
 }
-
+#[derive(Clone)]
 pub(crate) struct Downloader {
     pub client: Client,
     pub endpoint: HdfsEndpoint,
     pub chunk_size: u64,
-    pub semaphore: Arc<Semaphore>,
+    pub concurrency: usize,
     pub downloaded_counter: Arc<AtomicU64>,
+    pub op: Arc<Operation>,
 }
-
 impl Downloader {
+    pub async fn chunk(&self, path: &str, offset: u64, len: u64) -> Result<(Vec<u8>, Lease)> {
+        let lease = self.op.reserve(len as usize).await?;
+        let bytes = self
+            .op
+            .retry_read("OPEN", Some(offset), || {
+                fetch_chunk(&self.client, &self.endpoint, path, offset, len)
+            })
+            .await?;
+        Ok((bytes, lease))
+    }
     pub async fn download_single_file_to_temp(
         &self,
         hdfs_path: String,
         temp_path: &Path,
         total_size: u64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(temp_path)
-            .await
-            .map_err(|e| e.to_string())?;
-        file.set_len(total_size).await.map_err(|e| e.to_string())?;
-        let shared_file = Arc::new(Mutex::new(file));
-
-        let mut join_set = JoinSet::new();
-        let mut offset = 0;
-
-        while offset < total_size {
-            let len = self.chunk_size.min(total_size - offset);
-            let permit = self
-                .semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| e.to_string())?;
-
-            while let Some(result) = join_set.try_join_next() {
-                result.map_err(|e| e.to_string())??;
-            }
-            let c_client = self.client.clone();
-            let endpoint = self.endpoint.clone();
-            let c_path = hdfs_path.clone();
-            let c_file = shared_file.clone();
-            let c_counter = self.downloaded_counter.clone();
-
-            join_set.spawn(async move {
-                let res =
-                    download_chunk(c_client, endpoint, c_path, offset, len, c_file, c_counter)
-                        .await;
-                drop(permit);
-                res
-            });
-
-            offset += len;
-        }
-
-        while let Some(task_res) = join_set.join_next().await {
-            task_res.map_err(|e| e.to_string())??;
-        }
-
-        shared_file
-            .lock()
-            .await
-            .flush()
-            .await
-            .map_err(|e| e.to_string())?;
-
+            .await?;
+        file.set_len(total_size).await?;
+        let file = Mutex::new(file);
+        // No detached download tasks: dropping the stream cancels outstanding GETs.
+        let file = Arc::new(file);
+        let file_for_work = file.clone();
+        let downloader = self.clone();
+        stream::iter((0..total_size).step_by(self.chunk_size as usize))
+            .map(move |offset| {
+                let file = file_for_work.clone();
+                let d = downloader.clone();
+                let path = hdfs_path.clone();
+                async move {
+                    let len = d.chunk_size.min(total_size - offset);
+                    let (bytes, _lease) = d.chunk(&path, offset, len).await?;
+                    d.op.check()?;
+                    let mut f = file.lock().await;
+                    f.seek(SeekFrom::Start(offset)).await?;
+                    f.write_all(&bytes).await?;
+                    d.downloaded_counter.fetch_add(len, Ordering::Relaxed);
+                    Ok::<(), Error>(())
+                }
+            })
+            .buffer_unordered(self.concurrency)
+            .try_for_each(|_| async { Ok(()) })
+            .await?;
+        file.lock().await.flush().await?;
         Ok(())
     }
+    pub fn reader(&self, path: String, size: u64) -> ChunkReader {
+        ChunkReader {
+            downloader: self.clone(),
+            path,
+            size,
+            offset: 0,
+            cursor: 0,
+            bytes: Vec::new(),
+            lease: None,
+            handle: Handle::current(),
+        }
+    }
 }
-
+// Used only on a blocking compression thread. A range is fetched, validated,
+// then consumed in order before requesting the next range.
+pub(crate) struct ChunkReader {
+    downloader: Downloader,
+    path: String,
+    size: u64,
+    offset: u64,
+    cursor: usize,
+    bytes: Vec<u8>,
+    lease: Option<Lease>,
+    handle: Handle,
+}
+impl Read for ChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let to_io = |e| std::io::Error::new(std::io::ErrorKind::Other, e);
+        self.downloader.op.check().map_err(to_io)?;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.cursor == self.bytes.len() {
+            self.bytes = Vec::new();
+            self.lease = None;
+            if self.offset == self.size {
+                return Ok(0);
+            }
+            let len = self.downloader.chunk_size.min(self.size - self.offset);
+            let (bytes, lease) = self
+                .handle
+                .block_on(self.downloader.chunk(&self.path, self.offset, len))
+                .map_err(to_io)?;
+            self.offset += len;
+            self.downloader
+                .downloaded_counter
+                .fetch_add(len, Ordering::Relaxed);
+            self.bytes = bytes;
+            self.lease = Some(lease);
+            self.cursor = 0;
+        }
+        let n = out.len().min(self.bytes.len() - self.cursor);
+        out[..n].copy_from_slice(&self.bytes[self.cursor..self.cursor + n]);
+        self.cursor += n;
+        Ok(n)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,13 +247,13 @@ mod tests {
             let error = checked_chunk(response(200).await, 7, length)
                 .await
                 .unwrap_err();
-            assert!(error.contains("offset 7"));
+            assert!(error.message.contains("offset 7"));
         }
     }
 
     #[tokio::test]
     async fn another_redirect_is_not_file_data() {
         let error = checked_chunk(response(307).await, 0, 3).await.unwrap_err();
-        assert!(error.contains("307"));
+        assert!(error.message.contains("307"));
     }
 }

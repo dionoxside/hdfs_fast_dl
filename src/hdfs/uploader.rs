@@ -1,5 +1,6 @@
 use super::client::HdfsEndpoint;
-use crate::core::auth::get_spnego_header;
+use crate::core::auth::spnego_header;
+use crate::core::error::{Error, Kind, Result};
 use futures_util::stream;
 use reqwest::{
     header::{AUTHORIZATION, LOCATION},
@@ -18,26 +19,23 @@ pub(crate) async fn upload_single_file_hdfs(
     hdfs_dest_path: String,
     overwrite: bool,
     uploaded_counter: Arc<AtomicU64>,
-) -> Result<u64, String> {
+) -> Result<u64> {
     let mut nn_url = endpoint.url(&hdfs_dest_path, "CREATE")?;
     nn_url
         .query_pairs_mut()
         .append_pair("overwrite", &overwrite.to_string());
-    let auth = get_spnego_header(&endpoint.host)?;
+    let auth = spnego_header(&endpoint.host).await?;
 
     let nn_res = client
         .put(nn_url)
         .header(AUTHORIZATION, auth)
         .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     if nn_res.status().as_u16() != 307 {
-        let status = nn_res.status();
-        let err_body = nn_res.text().await.unwrap_or_default();
-        return Err(format!(
-            "Expected 307 redirect from NameNode, got {}: {}",
-            status, err_body
+        return Err(Error::http(
+            nn_res.status(),
+            "expected 307 NameNode redirect",
         ));
     }
 
@@ -46,13 +44,11 @@ pub(crate) async fn upload_single_file_hdfs(
         .get(LOCATION)
         .ok_or("Missing Location header in 307 redirect")?
         .to_str()
-        .map_err(|e| e.to_string())?
+        .map_err(|_| Error::new(Kind::Integrity, "Invalid Location header"))?
         .to_string();
 
-    let file = File::open(&local_path)
-        .await
-        .map_err(|e| format!("Gagal membuka file lokal '{}': {}", local_path, e))?;
-    let file_size = file.metadata().await.map_err(|e| e.to_string())?.len();
+    let file = File::open(&local_path).await?;
+    let file_size = file.metadata().await?.len();
     let counter_clone = uploaded_counter.clone();
 
     let stream = stream::unfold(file, move |mut f| {
@@ -78,11 +74,10 @@ pub(crate) async fn upload_single_file_hdfs(
         .header(reqwest::header::CONTENT_LENGTH, file_size)
         .body(body)
         .send()
-        .await
-        .map_err(|e| format!("DataNode upload error: {}", e.without_url()))?;
+        .await?;
 
     if dn_res.status().as_u16() != 201 {
-        return Err(format!("Expected 201 Created, got {}", dn_res.status()));
+        return Err(Error::http(dn_res.status(), "expected 201 Created"));
     }
 
     Ok(file_size)

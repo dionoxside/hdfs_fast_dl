@@ -46,7 +46,7 @@ type GssReleaseNameFn = unsafe extern "C" fn(*mut u32, *mut *mut c_void) -> u32;
 type GssDeleteSecContextFn =
     unsafe extern "C" fn(*mut u32, *mut *mut c_void, *mut GssBufferDesc) -> u32;
 
-pub(crate) fn get_spnego_header(host: &str) -> Result<HeaderValue, String> {
+fn get_spnego_header_impl(host: &str) -> Result<HeaderValue, String> {
     unsafe {
         let lib = Library::new("libgssapi_krb5.so.2")
             .or_else(|_| Library::new("libgssapi_krb5.so"))
@@ -136,4 +136,16 @@ pub(crate) fn get_spnego_header(host: &str) -> Result<HeaderValue, String> {
 
         HeaderValue::from_str(&format!("Negotiate {}", encoded?)).map_err(|e| e.to_string())
     }
+}
+
+pub(crate) fn get_spnego_header(host: &str) -> super::error::Result<HeaderValue> {
+    get_spnego_header_impl(host)
+        .map_err(|e| super::error::Error::new(super::error::Kind::Authentication, e))
+}
+
+pub(crate) async fn spnego_header(host: &str) -> super::error::Result<HeaderValue> {
+    let host = host.to_owned();
+    tokio::task::spawn_blocking(move || get_spnego_header(&host))
+        .await
+        .map_err(|e| super::error::Error::new(super::error::Kind::Authentication, e.to_string()))?
 }

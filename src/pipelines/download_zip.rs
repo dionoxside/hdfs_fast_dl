@@ -1,17 +1,27 @@
-use super::download::{DownloadPlan, DownloadRequest};
-use super::spawn_byte_progress_monitor;
+use super::download::{filename, stage, DownloadPlan, DownloadRequest};
 use crate::{
-    archive::zip_builder::write_archive,
-    archive::zip_builder::write_files,
-    core::progress::{py_print_progress, render_bar},
+    archive::{
+        row_splitter::{write_split_rows_to_zip, RowSplit},
+        zip_builder::{write_archive, write_reader},
+    },
+    core::{
+        error::{Error, Kind, Result},
+        progress::py_print_progress,
+    },
 };
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+use std::{
+    fs::File,
+    io::Read,
+    sync::{atomic::AtomicU64, Arc},
 };
-use tokio::task::spawn_blocking;
 
-pub(crate) async fn run_standard_pipeline(request: DownloadRequest) -> Result<u64, String> {
+pub(crate) async fn run_standard_pipeline(request: DownloadRequest) -> Result<u64> {
+    Ok(run(request, None).await?.0)
+}
+pub(crate) async fn run(request: DownloadRequest, split: Option<RowSplit>) -> Result<(u64, usize)> {
+    if split.as_ref().is_some_and(|s| s.rows_per_file == 0) {
+        return Err("rows_per_file must be greater than 0".into());
+    }
     let DownloadRequest {
         endpoint,
         paths,
@@ -21,83 +31,119 @@ pub(crate) async fn run_standard_pipeline(request: DownloadRequest) -> Result<u6
         concurrency,
         archive,
         show_progress,
+        op,
+        streaming,
     } = request;
-    let plan = DownloadPlan::prepare(endpoint, paths, show_progress).await?;
-    let total_bytes = plan.total_bytes;
-    let downloaded_counter = Arc::new(AtomicU64::new(0));
-    let dl_done = Arc::new(AtomicBool::new(false));
-    let monitor_handle = if show_progress {
-        Some(spawn_byte_progress_monitor(
-            "DOWNLOAD",
-            downloaded_counter.clone(),
-            dl_done.clone(),
-            total_bytes,
-            250,
-        ))
+    let plan = DownloadPlan::prepare(endpoint, paths, show_progress, &op).await?;
+    let total = plan.total_bytes;
+    let counter = Arc::new(AtomicU64::new(0));
+    let compressed = Arc::new(AtomicU64::new(0));
+    let downloader = plan.downloader(chunk_size, concurrency, counter.clone(), op.clone());
+    let _progress = if show_progress {
+        Some(super::Monitor::new("DOWNLOAD", counter.clone(), total, 250))
     } else {
         None
     };
-
-    let downloads = plan
-        .download(
-            &output_zip_path,
-            chunk_size,
-            concurrency,
-            downloaded_counter,
-        )
-        .await?;
-
-    dl_done.store(true, Ordering::Relaxed);
-    if let Some(h) = monitor_handle {
-        let _ = h.await;
-        py_print_progress(&format!(
-            "[DOWNLOAD] {} 100.0% | {:.2}/{:.2} MB - Selesai!",
-            render_bar(100.0),
-            total_bytes as f64 / (1024.0 * 1024.0),
-            total_bytes as f64 / (1024.0 * 1024.0)
-        ));
+    let custom = inner_names.unwrap_or_default();
+    let mut sources: Vec<(Box<dyn Read + Send>, String)> = Vec::new();
+    // Streaming readers are lazy; no raw files or parallel range prefetch.
+    let directory;
+    if streaming {
+        directory = stage(&output_zip_path)?;
+        for (idx, (path, size)) in plan.files.into_iter().enumerate() {
+            let name = filename(&path, idx);
+            sources.push((Box::new(downloader.reader(path, size)), name));
+        }
+    } else {
+        let downloads = plan.download(&output_zip_path, &downloader).await?;
+        directory = downloads.directory;
+        // Open each file only when it is needed (see paths below).
+        for (path, name) in downloads.entries {
+            sources.push((Box::new(LazyFile { path, file: None }), name));
+        }
     }
-
-    let compressed_counter = Arc::new(AtomicU64::new(0));
-    let zip_done = Arc::new(AtomicBool::new(false));
-    let zip_monitor = if show_progress {
-        Some(spawn_byte_progress_monitor(
-            "ZIPPING",
-            compressed_counter.clone(),
-            zip_done.clone(),
-            total_bytes,
-            250,
-        ))
+    let _stream_download_progress = if streaming {
+        _progress
+    } else {
+        drop(_progress);
+        None
+    };
+    let _zip_progress = if show_progress && split.is_some() {
+        Some(super::Monitor::rows(compressed.clone()))
+    } else if show_progress {
+        Some(super::Monitor::new("ZIP", compressed.clone(), total, 250))
     } else {
         None
     };
-
-    let out_clone = output_zip_path.clone();
-    let c_counter = compressed_counter.clone();
-    spawn_blocking(move || {
-        write_archive(downloads.directory.path(), &out_clone, |zip| {
-            write_files(
-                zip,
-                downloads.entries,
-                &inner_names.unwrap_or_default(),
-                &archive,
-                c_counter,
-            )
+    // One compression job per process: leave blocking workers free for Tokio file I/O.
+    static ZIP_SLOT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _zip_permit = op
+        .interruptible(async {
+            ZIP_SLOT
+                .get_or_init(|| tokio::sync::Semaphore::new(1))
+                .acquire()
+                .await
+                .map_err(|_| Error::new(Kind::Resource, "ZIP worker closed"))
+        })
+        .await?;
+    let op2 = op.clone();
+    let parts = tokio::task::spawn_blocking(move || {
+        write_archive(directory.path(), &output_zip_path, &op2, |zip| {
+            let mut parts = 0;
+            for (idx, (reader, name)) in sources.into_iter().enumerate() {
+                op2.check()?;
+                let inner = custom
+                    .get(idx)
+                    .filter(|n| !n.trim().is_empty())
+                    .map(String::as_str);
+                if let Some(split) = &split {
+                    parts += write_split_rows_to_zip(
+                        zip,
+                        reader,
+                        &name,
+                        inner,
+                        split,
+                        &archive,
+                        &compressed,
+                        &op2,
+                    )?;
+                } else {
+                    write_reader(
+                        zip,
+                        reader,
+                        inner.unwrap_or(&name),
+                        &archive,
+                        &compressed,
+                        &op2,
+                    )?;
+                }
+            }
+            Ok(parts)
         })
     })
     .await
-    .map_err(|e| e.to_string())??;
-
-    zip_done.store(true, Ordering::Relaxed);
-    if let Some(h) = zip_monitor {
-        let _ = h.await;
+    .map_err(|e| Error::new(Kind::Internal, e.to_string()))??;
+    if show_progress {
         py_print_progress(&format!(
-            "[ZIPPING ] {} 100.0% | {:.2}/{:.2} MB - Selesai!",
-            render_bar(100.0),
-            total_bytes as f64 / (1024.0 * 1024.0),
-            total_bytes as f64 / (1024.0 * 1024.0)
+            "[SELESAI] {} bytes downloaded; ZIP published",
+            total
         ));
     }
-
-    Ok(total_bytes)
+    op.log(
+        "archive_published",
+        serde_json::json!({"bytes":total,"parts":parts,"streaming":streaming}),
+    );
+    Ok((total, parts))
+}
+struct LazyFile {
+    path: std::path::PathBuf,
+    file: Option<File>,
+}
+impl Read for LazyFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.file.is_none() {
+            self.file = Some(File::open(&self.path)?);
+        }
+        self.file.as_mut().unwrap().read(buf)
+    }
 }
